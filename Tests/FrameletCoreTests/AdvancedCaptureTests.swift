@@ -61,6 +61,13 @@ extension ImagingChecks {
         guard case .rejected = try stitcher.append(scrollViewport(source, offset: 240)) else { throw Failure(description: "upward scroll must not append old rows") }
         try expect(stitcher.height == 730, "rejected frames leave result unchanged")
     }
+    private static func scrollPixels(_ image: CGImage) throws -> [UInt8] {
+        let ctx = try unwrap(Imaging.context(width: image.width, height: image.height))
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return Array(UnsafeBufferPointer(start: try unwrap(ctx.data).assumingMemoryBound(to: UInt8.self), count: ctx.bytesPerRow * ctx.height))
+    }
+
     static func scrollPixelFidelity() throws {
         let source = try scrollFixture()
         let stitcher = try ScrollStitcher(first: scrollViewport(source, offset: 0))
@@ -70,14 +77,8 @@ extension ImagingChecks {
             }
         }
         let full = try stitcher.image(), expected = try scrollViewport(source, offset: 0, body: 1084)
-        func bytes(_ image: CGImage) throws -> [UInt8] {
-            let ctx = try unwrap(Imaging.context(width: image.width, height: image.height))
-            ctx.interpolationQuality = .none
-            ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-            return Array(UnsafeBufferPointer(start: try unwrap(ctx.data).assumingMemoryBound(to: UInt8.self), count: ctx.bytesPerRow * ctx.height))
-        }
-        let pixels = try bytes(expected)
-        try expect(try bytes(full) == pixels, "native output must preserve every pixel across 100 thin seams")
+        let pixels = try scrollPixels(expected)
+        try expect(try scrollPixels(full) == pixels, "native output must preserve every pixel across 100 thin seams")
         let board = NSPasteboard(name: .init("com.framelet.checks.long-pixels.\(UUID().uuidString)"))
         defer { board.releaseGlobally() }
         try Imaging.writePasteboard(full, to: board)
@@ -86,7 +87,7 @@ extension ImagingChecks {
             let src = try unwrap(CGImageSourceCreateWithData(data as CFData, nil))
             let decoded = try unwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
             try expect(decoded.width == full.width && decoded.height == full.height, "clipboard must not downsample")
-            try expect(try bytes(decoded) == pixels, "PNG and TIFF must preserve pixels, not export the preview")
+            try expect(try scrollPixels(decoded) == pixels, "PNG and TIFF must preserve pixels, not export the preview")
         }
         let preview = try stitcher.image(previewWidth: 60)
         try expect(preview.width == 60 && preview.height == 560, "preview follows width without a shrinking height cap")
@@ -109,6 +110,35 @@ extension ImagingChecks {
         let next = try unwrap(b.cropping(to: CGRect(x: 0, y: 200, width: b.width, height: 1200)))
         let valid = try ScrollStitcher(first: first)
         try expect(try valid.append(next) == .appended(200), "real text overlap remains accepted")
+    }
+
+    static func scrollStitchesWideTextSelection() throws {
+        let width = 1600, viewportHeight = 480, shift = 88
+        let ctx = try unwrap(Imaging.context(width: width, height: viewportHeight + shift))
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: viewportHeight + shift))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        for line in 0..<24 {
+            let text = "Framelet screenshot · section \(line + 1)"
+            (text as NSString).draw(at: CGPoint(x: 40, y: line * 22 + 20), withAttributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+                .foregroundColor: NSColor.black
+            ])
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let source = try unwrap(ctx.makeImage())
+        func viewport(_ offset: Int) throws -> CGImage {
+            try unwrap(source.cropping(to: CGRect(x: 0, y: offset, width: width, height: viewportHeight)))
+        }
+        let stitcher = try ScrollStitcher(first: viewport(0))
+        let result = try stitcher.append(viewport(shift))
+        try expect(result == .appended(shift), "wide text selection should append \(shift) rows, got \(result)")
+        try expect(try scrollPixels(stitcher.image()) == scrollPixels(source), "the seam must preserve every text row")
+        guard case .rejected = try stitcher.append(viewport(0)) else {
+            throw Failure(description: "scrolling back over the same text must not append")
+        }
+        try expect(stitcher.height == source.height, "scrolling back must preserve the result")
     }
 
     static func scrollRejectsAmbiguity() throws {
