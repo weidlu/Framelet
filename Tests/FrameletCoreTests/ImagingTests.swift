@@ -17,6 +17,7 @@ import FrameletCore
             ("sRGB 取色和坐标方向",pixelColorSampling),
             ("长截图连续拼接与固定页头页脚",scrollStitchContinuity),
             ("真实网页重复段落不误拼",scrollRejectsRepeatedParagraphs),
+            ("长截图拼接留白较多的文本",scrollStitchesWideTextSelection),
             ("长图细条拼接及 PNG/TIFF 逐像素保真",scrollPixelFidelity),
             ("长截图拒绝无重叠和空白误拼",scrollRejectsAmbiguity),
             ("截图阶段与鼠标光标一致",capturePointerPhases),

@@ -51,6 +51,7 @@ public final class ScrollStitcher {
         for shift in -maxShift...maxShift where shift != 0 {
             scores[shift] = signature.alignmentError(next, shift: shift, top: candidateTop, bottom: candidateBottom, probe: true)
         }
+        let exactProbes = scores.compactMap { $0.value == 0 ? $0.key : nil }
         let coarse = scores.sorted { $0.value < $1.value }.prefix(10).map(\.key)
         scores.removeAll(keepingCapacity: true)
         for center in coarse {
@@ -59,13 +60,21 @@ public final class ScrollStitcher {
         guard let best = scores.min(by: { $0.value < $1.value }), best.value < 4.0 else {
             return .rejected("暂时跟不上滚动，请减速；若预览没有增长，请向上回到已截末尾附近。")
         }
-        guard best.key > 0 else { return .rejected("检测到向上滚动，已保留结果。请回到末尾继续向下。") }
         let rival = scores.filter { abs($0.key - best.key) > 3 }.map(\.value).min() ?? 255
-        guard rival - best.value > max(0.18, best.value * 0.25) else {
-            return .rejected("重复或空白内容无法确定接缝，暂未追加；请继续缓慢向下滚动。")
+        let shift: Int
+        let needsExactMatch = rival - best.value <= max(0.18, best.value * 0.25)
+        if needsExactMatch {
+            // Wide margins and repeated text can bury the few pixels that
+            // distinguish the true overlap in a sampled average.
+            guard let exact = signature.uniqueExactShift(next, candidates: exactProbes, top: candidateTop, bottom: candidateBottom) else {
+                return .rejected("重复或空白内容无法确定接缝，暂未追加；请继续缓慢向下滚动。")
+            }
+            shift = exact
+        } else {
+            shift = best.key
         }
-        let shift = best.key
-        guard Self.validatesPixels(previous, image, shift: shift, top: candidateTop, bottom: candidateBottom) else {
+        guard shift > 0 else { return .rejected("检测到向上滚动，已保留结果。请回到末尾继续向下。") }
+        guard Self.validatesPixels(previous, image, shift: shift, top: candidateTop, bottom: candidateBottom, exact: needsExactMatch) else {
             return .rejected("版式相似但内容不匹配，暂未追加；请回到已截末尾附近再向下滚动。")
         }
         guard height + shift <= maxHeight, width * (height + shift) <= maxPixels else {
@@ -83,7 +92,7 @@ public final class ScrollStitcher {
         return .appended(shift)
     }
 
-    private static func validatesPixels(_ previous: CGImage, _ next: CGImage, shift: Int, top: Int, bottom: Int) -> Bool {
+    private static func validatesPixels(_ previous: CGImage, _ next: CGImage, shift: Int, top: Int, bottom: Int, exact: Bool) -> Bool {
         // Signatures find a candidate, but repeated paragraphs can look almost
         // identical after averaging. Validate actual pixels before committing.
         // Ignore only a narrow scrollbar edge; retain the left content gutter.
@@ -99,6 +108,7 @@ public final class ScrollStitcher {
         }
         guard let a = raster(previous, y: top + shift), let b = raster(next, y: top),
               let ap = a.data?.assumingMemoryBound(to: UInt8.self), let bp = b.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+        if exact { return memcmp(ap, bp, width * height * 4) == 0 }
         var mismatches = 0, firstBadRow = height, lastBadRow = -1, groups = 0
         for y in 0..<height {
             var rowMismatch = 0
@@ -204,6 +214,29 @@ public struct ScrollSignature {
         }
         return count
     }
+    fileprivate func uniqueExactShift(_ other: ScrollSignature, candidates: [Int], top: Int, bottom: Int) -> Int? {
+        let rowBytes = Self.columns * 4
+        return rows.withUnsafeBufferPointer { current in
+            other.rows.withUnsafeBufferPointer { next in
+                guard let current = current.baseAddress, let next = next.baseAddress else { return nil }
+                var match: Int?
+                for shift in candidates {
+                    let start = top + max(0, -shift)
+                    let end = height - bottom - max(0, shift)
+                    let first = next + start * rowBytes
+                    guard memcmp(current + (start + shift) * rowBytes, first, (end - start) * rowBytes) == 0 else { continue }
+                    guard match == nil else { return nil }
+                    // A uniform overlap provides no evidence of displacement.
+                    guard ((start + 1)..<end).contains(where: {
+                        memcmp(first, next + $0 * rowBytes, rowBytes) != 0
+                    }) else { return nil }
+                    match = shift
+                }
+                return match
+            }
+        }
+    }
+
     fileprivate func alignmentError(_ other: ScrollSignature, shift: Int, top: Int, bottom: Int, probe: Bool = false) -> Double {
         let start = top + max(0, -shift)
         let end = height - bottom - max(0, shift)
